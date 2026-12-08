@@ -19,6 +19,10 @@ Contents:
   profile home and profile-specific provider name; no interactive owner session.
 - `plugin/stock_edge.py`: explicit ASGI app factory using stock
   `AuthorityConnection` and `WSTransport`; no automatic plugin registration.
+- `plugin/stock_mount.py`: in-process router resolving the owning gateway
+  authority on each request, without bootstrapping another owner.
+- `plugin/stock_push.py`: targeted prompt lifecycle service, device/session
+  subscriptions and opt-in APNs transport.
 - `plugin/device_tokens.py`: existing hashed registry persistence; missing stored
   scopes grant nothing. No live registry files are included.
 - `plugin/audit_log.py`: bounded profile-local audit records, including exact
@@ -42,17 +46,23 @@ Contents:
    allowed_origins=explicit_browser_origins)`. The resolved home must exactly
    equal `authority.profile_id`. Do not create another gateway or authority for a
    live profile merely to serve mobile traffic.
-4. The factory contains **complete absolute route paths** under
-   `/api/plugins/hermes-mobile/stock`. Serve it on an isolated loopback listener
-   for staging. If composing ASGI applications later, preserve those paths.
-   This PR deliberately supplies no production mounting recipe: stock's plugin
-   middleware has its own authentication/ticket gate, so mounting beneath its
-   guarded prefix without integration work may reject requests before this edge.
-   Never bypass that gate globally or register broad anonymous exemptions.
-5. Wire provider registration through the host's profile-scoped plugin registrar
-   only when production lifecycle integration is implemented. The standalone
-   staging edge calls its own bound provider directly; it does not register
-   token routes or issue stock plugin WebSocket tickets.
+4. For stock composition, export
+   `router = create_owner_router(resolved_profile_home, allowed_origins=origins,
+   push=optional_push_lifecycle)` from the trusted plugin's dashboard API module.
+   Stock's loader adds `/api/plugins/hermes-mobile`; the router adds `/stock`.
+   Preserve stock HTTP middleware, plugin consent, profile/secret dependencies
+   and `PluginApiWebSocketGate`. Use in-process isolation: host-isolated HTTP
+   forwarding cannot carry sockets. The standalone app factory retains complete
+   absolute paths for isolated loopback experiments.
+5. The router resolves `request.app.state.gateway_runner` and that runner's
+   `authority_for_home` on every request. It pins the explicit home and rejects
+   missing, draining, retiring, retired or foreign owners. Relay-only standalone
+   dashboards return 503, never another authority. Owner replacement invalidates
+   mobile tickets; existing sockets close when their owner disappears. No global
+   device-provider registration, bearer-route exemption or owner fallback is
+   added. Stock HTTP auth must succeed independently of the mobile bearer using
+   a supported stock session/native-auth path; a device bearer alone is not
+   granted access through the outer HTTP gate.
 6. Preserve existing `device_tokens.json` records and private file permissions.
    Issue credentials only through a separately authorized owner-side path; this
    app has **no device-issuance/admin HTTP route**. Never use a shared dashboard
@@ -63,6 +73,49 @@ Contents:
    redemption, restart persistence, or cross-process socket shutdown. Device
    registry persistence is shared by home; a failed revoke write is reported as
    unavailable and only the issuing process's deny-set is guaranteed.
+
+### Push lifecycle composition
+
+Create one `PushLifecycle(home, sender=targeted_sender)` in the owning plugin
+package, call `push.register(ctx)` from its stock `register(ctx)`, and pass that
+**same object** to `create_owner_router`. Keep it in profile-owned module state,
+not a process-global cross-profile singleton. Stock registration leases remove
+the hooks; `ctx.on_unload` calls `close()` to drop queued work and stop the lazy
+worker. An embedding host without a plugin context must call `close()` itself.
+
+The sender signature is `(apns_token, environment, payload) -> HTTP_status`.
+For real delivery explicitly construct
+`APNsTransport(topic=bundle_id, jwt_provider=profile_bound_jwt_supplier)`.
+The supplier owns ES256 signing, caching and private key retrieval for this
+profile; it must not borrow another profile's ambient secrets. No signing
+supplier is configured automatically. The default edge creates no sender.
+Tests inject a fake sender and mock the HTTP/2 client.
+
+With a lifecycle supplied, `POST .../stock/push/me` takes exactly `token`
+(64 hexadecimal characters), `environment` (`sandbox` or `production`),
+`sessions` (1–32 explicit session IDs), and `events` (a nonempty subset of
+`approval`, `clarify`). `DELETE .../stock/push/me` removes only the authenticated
+device's subscription. Approval requires `approve`; clarify requires `chat`.
+Bodies are capped at 8 KiB. A device cannot overwrite another device's
+registered APNs endpoint.
+
+Subscriptions live in atomic mode-0600 `stock_mobile_push.json`, keyed by
+device ID. Legacy push and ActivityKit registries are not imported, modified or
+broadcast to. Current scopes, in-process revocation and subscriptions are checked
+before delivery. Notifications use generic text and exact session/prompt/
+generation coordinates, never commands, questions or answers. Only
+generation-bound approval/clarify prompts are supported. Settlement and newer
+observed generations suppress queued stale work; work expires after 30 seconds.
+The queue, open-prompt table and subscription registry are bounded at 64, 256
+and 128 respectively (queue capacity configurable up to 256). Full queues drop
+new work. APNs 410 prunes only the unchanged target subscription. Failures log
+no endpoint, credential or transport exception text.
+
+This is best-effort notification, not an approval transport or durable queue.
+There are no retries, turn-complete alerts or ActivityKit updates. A push already
+handed to the transport cannot be recalled by later revocation/settlement.
+`close()` waits up to six seconds for an in-flight sender; injected senders must
+honor bounded network timeouts.
 
 ## Client protocol changes required
 
@@ -85,6 +138,15 @@ The current legacy iOS app cannot connect unchanged.
    protocol is `hermes-mobile-stock-v1`. This is a staging mobile protocol,
    **not** stock's `hermes-plugin-v1` ticket protocol. URL query credentials and
    `/api/ws?token=...` are not supported.
+   Mounted mode additionally requires stock admission: obtain a separate ticket
+   through authenticated
+   `POST /api/webapp/socket-ticket?socket=plugin&plugin=hermes-mobile` on a
+   supported stock surface. Offer all four protocols: `hermes-plugin-v1`,
+   `hermes-plugin-ticket.<stock-ticket>`, `hermes-mobile-stock-v1`, and
+   `hermes-mobile-ticket.<mobile-ticket>`. Both tickets must target the same
+   profile and are consumed once. The stock gate strips its ticket and stamps
+   its principal; the adapter requires this admission even for absent-Origin
+   native clients. The mobile edge accepts no query profile selectors.
 5. Use stock JSON-RPC session methods and responses. Resume a session before
    submitting prompts or approving requests. Read methods require an admitted
    device socket; chat additionally enables create/submit/receipt/cancel/
@@ -104,6 +166,20 @@ The current legacy iOS app cannot connect unchanged.
    dispatch. This is not a hard one-second guarantee during a long handler.
 
 ## Verification
+
+The owner-mount/push follow-up passes **44 tests in 3 files**, zero failures,
+22.5 seconds, one worker and retries disabled through the canonical stock
+runner. Ruff and whitespace checks pass. The 12 added tests cover real stock
+plugin-ticket redemption plus independent mobile tickets, missing/reused/
+wrong-plugin tickets, preserved router dependencies, owner retirement/draining/
+scope refusal, device-owned subscriptions, queued scope/revocation/settlement/
+generation checks, 410 pruning, targeted APNs transport, and plugin unload.
+One test drives an actual native approval waiter through
+`SessionAuthority.register_approval`, the stock queued owner-scoped prompt
+hooks and mocked push delivery, then verifies settlement. Stock discovery/
+consent is controlled in the router harness; full installer and outer HTTP
+sign-in acceptance are still release gates. No real APNs call or device test
+was performed. Earlier 32-test receipts below describe the foundation.
 
 Run from a prepared **pinned stock checkout**, substituting the absolute path to
 this contribution:
@@ -137,10 +213,50 @@ Synthetic event delivery and the deterministic worker are not proof of physical
 iOS behavior. The entire host/fork suite has not been certified by this work.
 
 PR-copy verification repeated all 32 tests successfully with credential variables
-cleared and temporary process/profile homes. Python AST checks cover every
-included module. The canonical stock runner was attempted but its selected
-runtime lacked pytest and entered isolated environment provisioning; it was
-interrupted. No canonical-runner or full-fork-CI pass is claimed.
+cleared and isolated process/profile homes. Python AST checks cover every
+included module. On 2026-12-08 the canonical stock runner passed **2 files,
+32 tests, zero failures in 14.5 seconds**, with one worker and retries disabled.
+Ruff also passed for the entire staging package. This is a targeted canonical
+pass, not a full stock-suite or full-fork-CI pass.
+
+The successful run used an isolated Python 3.14 venv at
+`/tank-data/hermes-mobile-stock-port/pytest-venv`, with `pytest==9.1.1`,
+`pytest-asyncio==1.4.0`, and `ruff==0.15.22`. A staging-only `.pth` exposes the
+already-installed stock runtime dependency directory and pinned stock checkout,
+and sets `HERMES_DISABLE_LAZY_INSTALLS=1` before imports. No runtime packages
+were installed into the live Hermes environment. Reproduce on this staging host:
+
+```sh
+HOME=/tank-data/hermes-mobile-stock-port/verification-home \
+HERMES_PYTHON=/tank-data/hermes-mobile-stock-port/pytest-venv/bin/python \
+HERMES_TEST_WORKERS=1 HERMES_TEST_FILE_RETRIES=0 \
+bash /usr/local/lib/hermes-agent/scripts/run_tests.sh \
+  /tank-data/hermes-mobile-stock-pr/staging/hermes-mobile-stock/tests \
+  -j 1 --file-retries 0
+```
+
+The earlier interrupted bootstrap remains under `verification-home`; it is not
+a live profile. The venv's dependency paths are host-specific, not a portable
+installer or a lock-complete development environment.
+
+### Stock mounting constraints confirmed during follow-up
+
+- Dashboard plugin routers mount below `/api/plugins/<name>`; host-isolated
+  plugin forwarding supports buffered HTTP, not WebSocket or streaming.
+- The stock browser WebSocket gate requires its own plugin/profile-bound ticket
+  and stock subprotocols. The mobile edge's single-use ticket does not replace
+  that outer gate. A mounting adapter must preserve both checks rather than
+  bypassing the host/origin/consent gate.
+- `register_dashboard_auth_provider` is launch-scope global registration, not
+  profile-scoped registration. Do not register device credentials globally as a
+  shortcut to route admission.
+- A standalone dashboard can relay sessions to a different gateway process;
+  it does not necessarily own `app.state.session_authority`. Merely exporting
+  a router cannot bind this factory to the correct gateway authority.
+- Stock exposes `on_session_prompt` and `on_session_prompt_settled` with exact
+  session/prompt/generation coordinates. The new lifecycle service registers
+  these hooks and is tested against native authority approval intake, stock
+  owner-scoped dispatch, settlement and unload with mocked APNs.
 
 ## Provenance
 
@@ -153,10 +269,11 @@ experiment; no legacy gateway observer implementation is copied here.
 
 ## Remaining gates and rollback
 
-Before release: implement and test stock plugin mounting/lifecycle registration,
-updated iOS pairing/REST/WS/approval handling, push lifecycle hooks with mocked
-APNs, session-create and broader multi-profile/multi-client acceptance coverage,
-and operational request/frame/resource limits. The application frame-size check
+Before release: package and accept the adapter through the real plugin installer,
+update iOS pairing/REST/dual-ticket WS/approval handling, configure profile-bound
+APNs signing and certify physical-device delivery, expand session-create and
+multi-profile/multi-client acceptance coverage, and enforce operational
+request/frame/resource limits. The application frame-size check
 occurs after receive; the embedding server also needs a transport-level limit.
 Audit persistence is best-effort, not transactional with approval resolution.
 

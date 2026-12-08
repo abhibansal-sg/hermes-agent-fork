@@ -18,11 +18,13 @@ CHAT = {"session.create", "prompt.submit", "prompt.receipt",
         "prompt.cancel", "session.interrupt"}
 
 
-def create_staging_app(authority, *, home, allowed_origins=()):
+def create_staging_app(authority, *, home, allowed_origins=(), push=None):
     """Use an already-owned authority. Never starts a gateway or grants owner access."""
     provider = MobileDeviceProvider(home)
     if str(provider.home) != authority.profile_id:
         raise ValueError("Authority must belong to the resolved profile home")
+    if push is not None and push.home != provider.home:
+        raise ValueError("Push home mismatch")
     app = FastAPI()
     tickets = {}
     origins = frozenset(allowed_origins)
@@ -54,7 +56,7 @@ def create_staging_app(authority, *, home, allowed_origins=()):
     async def capabilities(request: Request):
         principal, _ = authenticate(request)
         return {"protocol": PROTOCOL, "scopes": list(principal.scopes),
-                "legacy_client": False, "push": False,
+                "legacy_client": False, "push": push is not None,
                 "approval_identity": ["session_id", "execution_generation", "prompt_id"],
                 "device_issuance": "owner CLI only; no HTTP issuance"}
 
@@ -93,6 +95,42 @@ def create_staging_app(authority, *, home, allowed_origins=()):
         tickets[hashlib.sha256(ticket.encode()).digest()] = (
             credential, now + 30, request.headers.get("origin"))
         return {"ticket": ticket, "expires_in": 30, "protocol": PROTOCOL}
+
+    if push is not None:
+        @app.post(PREFIX + "/push/me")
+        async def subscribe_push(request: Request):
+            principal, _ = authenticate(request)
+            from .stock_push import KINDS
+            try:
+                raw = bytearray()
+                async for chunk in request.stream():
+                    raw.extend(chunk)
+                    if len(raw) > 8192:
+                        raise HTTPException(413, "Subscription too large")
+                body = json.loads(raw)
+                if not isinstance(body, dict) or set(body) != {
+                        "token", "environment", "sessions", "events"}:
+                    raise ValueError()
+                events = body["events"]
+                if (not isinstance(events, list)
+                        or any(not isinstance(e, str) or e not in KINDS
+                               or KINDS[e] not in principal.scopes for e in events)):
+                    raise HTTPException(403, "Device scope required")
+                push.subscribe(principal.principal, **body)
+            except (ValueError, TypeError):
+                raise HTTPException(400, "Invalid push subscription") from None
+            except OSError:
+                raise HTTPException(503, "Push registry unavailable") from None
+            return {"registered": True}
+
+        @app.delete(PREFIX + "/push/me")
+        async def unsubscribe_push(request: Request):
+            principal, _ = authenticate(request)
+            try:
+                push.unsubscribe(principal.principal)
+            except (ValueError, OSError):
+                raise HTTPException(503, "Push registry unavailable") from None
+            return {"removed": True}
 
     @app.websocket(PREFIX + "/ws")
     async def socket(ws: WebSocket):
